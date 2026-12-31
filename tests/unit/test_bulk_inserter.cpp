@@ -134,14 +134,16 @@ TEST_F(BulkInserterTest, StopBeforeCommit) {
     EXPECT_FALSE(first.is_game_loaded(game_id));
     {
         pqxx::work tx(c);
-        EXPECT_TRUE(tx.exec_params("SELECT 1 FROM play_events WHERE game_id=$1", game_id).empty());
+        auto rows = tx.exec_params("SELECT 1 FROM play_events WHERE game_id=$1", game_id);
+        EXPECT_TRUE(rows.empty()) << "rows after marker rejection=" << rows.size();
         tx.exec("DROP TRIGGER " + guard + " ON etl_progress");
         tx.exec("DROP FUNCTION " + guard + "()");
         tx.commit();
         guard.clear();
     }
     BulkInserter retry(conn);
-    ASSERT_EQ(retry.bulk_insert_play_by_play(pbp, season), 50);
+    auto inserted = retry.bulk_insert_play_by_play(pbp, season);
+    ASSERT_EQ(inserted, 50) << "rows inserted on retry=" << inserted;
     reconcile();
 }
 

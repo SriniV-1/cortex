@@ -14,37 +14,14 @@ Each successful recovery checks every persisted field for actions 1–50, includ
 
 ## Reproduce
 
-Install the dependencies in the CI workflow and use CTest 3.21 or later. From the fixed checkout, create a second worktree to exercise the original implementation with the same tests and benchmark.
+Use Linux with the CI dependencies, Ninja and a dedicated test database initialized with `sql/schema.sql`. The comparison uses the Release build in `build/` or configures it if absent. Allow at least 4,096 open files per process.
 
 ```bash
-export CORTEX_TEST_DB='host=localhost port=5432 dbname=cortex_test'
-export CORTEX_RUN_DB_TESTS=1
-psql "$CORTEX_TEST_DB" -v ON_ERROR_STOP=1 -f sql/schema.sql
-git worktree add --detach ../cortex-before HEAD
-git -C ../cortex-before restore --source=61a10baeb9e0f9d7f02eceff40852aef7315d17f -- \
-  include/etl/BulkInserter.hpp src/etl/BulkInserter.cpp \
-  include/serving/HttpServer.hpp src/serving/Connection.cpp
-for tree in ../cortex-before .; do
-  cmake -S "$tree" -B "$tree/build" -DCMAKE_BUILD_TYPE=Release
-  cmake --build "$tree/build" --target cortex_tests cortex_ws_backpressure -j2
-done
-# The old implementation should fail the rollback and pending-write checks.
-ctest --test-dir ../cortex-before/build --output-on-failure -R 'StopBeforeCommit|PendingWritesCountAfterFlush'
+CORTEX_TEST_DB='host=localhost port=5432 dbname=cortex_test' python3 scripts/compare_recovery.py
 ```
 
-Run the corrected fixtures twice on the same database. CI rejects missing and skipped database tests in either report.
+The command builds only the recovery tests and benchmark. It copies the current source into a temporary directory and restores the two changed implementation/header pairs from `61a10baeb9e0f9d7f02eceff40852aef7315d17f`, fetching that commit from `origin` if missing. Both builds use the current fixtures. The original code must leave 50 rows after marker rejection, insert zero rows on retry and accept the extra WebSocket frame. The corrected code must pass both tests. The script verifies fixture cleanup after each run, then prints paired measurements for 0%, 1% and 10% stopped readers.
 
-```bash
-for pass in first second; do
-  (cd build && ctest --output-on-failure -R 'BulkInserterTest|WebSocketBackpressure' --output-junit "$pass.xml")
-done
-python3 scripts/check_db_tests.py build/first.xml build/second.xml
-ulimit -n 4096
-for pct in 0 1 10; do
-  for tree in ../cortex-before .; do
-    "$tree/build/cortex_ws_backpressure" "$pct"
-  done
-done
-```
+To opt into the comparison for a pull request, include `[compare-recovery]` in the head commit message. The Linux Release job reads that message on the normal PR build. Later untagged commits run only the current benchmark. Editing the PR description does not trigger a build.
 
 The benchmark drives 1,000 local socket pairs through the WebSocket output path. Each process sends 120 payloads of 4 KiB at 20 Hz. Slow peers stop reading after upgrade. Healthy p99 covers injection through receipt. The benchmark samples unsent userspace bytes after each flush and records peak process RSS, disconnects and healthy readers still missing frames after a one-second drain. Compare runs at the same observed rate. The harness excludes TCP, the server event loop and upstream processing.

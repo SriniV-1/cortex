@@ -44,6 +44,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The PR head is the second parent of the checked-out test merge.
+          fetch-depth: ${{ runner.os == 'Linux' && matrix.build_type == 'Release' && github.event_name == 'pull_request' && 2 || 1 }}
 
       - name: Install dependencies (Ubuntu)
         if: runner.os == 'Linux'
@@ -160,11 +163,22 @@ jobs:
 
       - name: Measure fixed-rate WebSocket output
         if: runner.os == 'Linux' && matrix.build_type == 'Release'
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          CORTEX_TEST_DB: "host=localhost port=5432 dbname=cortex_test"
         run: |
           ulimit -n 4096
-          for percent in 0 1 10; do
-            ./build/cortex_ws_backpressure "$percent"
-          done
+          message=""
+          if [[ -n "$PR_HEAD" ]]; then
+            message=$(git log -1 --format=%B "$PR_HEAD")
+          fi
+          if [[ "$message" == *"[compare-recovery]"* ]]; then
+            python3 scripts/compare_recovery.py
+          else
+            for percent in 0 1 10; do
+              ./build/cortex_ws_backpressure "$percent"
+            done
+          fi
 
       - name: Run integration tests
         env:

@@ -320,7 +320,7 @@ TEST_F(WebSocketBackpressure, PendingWritesCountAfterFlush) {
     ASSERT_FALSE(server->closed());
     ASSERT_TRUE(poller.interest & IOEvent::Writable);
     server->ws_send(payload);
-    EXPECT_TRUE(server->closed());
+    EXPECT_TRUE(server->closed()) << "accepted second frame after partial write";
 }
 
 TEST_F(WebSocketBackpressure, CountsFrameHeaderAndReclaimsSentBytes) {

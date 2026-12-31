@@ -331,6 +331,8 @@ target_include_directories(cortex_server PRIVATE ${ORT_INCLUDE_DIR})
 # ── WebSocket load test ───────────────────────────────────────────────────
 add_executable(cortex_ws_load tests/benchmarks/bench_ws_load.cpp)
 target_link_libraries(cortex_ws_load PRIVATE cortex_serving_lib)
+add_executable(cortex_ws_backpressure tests/benchmarks/bench_ws_backpressure.cpp)
+target_link_libraries(cortex_ws_backpressure PRIVATE cortex_serving_lib)
 
 # ── Similarity index benchmark ────────────────────────────────────────────
 add_executable(cortex_similarity tests/benchmarks/bench_similarity.cpp)

@@ -110,6 +110,7 @@ private:
                        const std::string& body, bool keep_alive = false);
 
     // WebSocket helpers
+    void  ws_enqueue(std::string frame);
     void  ws_parse_incoming();
     void  ws_flush_outbound();
     std::string ws_encode_frame(const std::string& payload);
@@ -121,7 +122,7 @@ public:
 
     int         fd_;
     IOPoller&   poller_;
-    State       state_              = State::Http;
+    std::atomic<State> state_{State::Http};
     bool        close_after_flush_  = false;  // set by send_response; actual close on flush
 
     // HTTP parser (llhttp)
@@ -153,6 +154,11 @@ public:
     std::mutex              ws_out_mu_;
     std::queue<std::string> ws_out_queue_;  // encoded frames
     static constexpr size_t kMaxWsQueueFrames = 1024;
+
+private:
+    // ws_out_mu_ guards both the queue and outstanding WebSocket writes.
+    static constexpr size_t kMaxWsPendingBytes = 256 * 1024;
+    size_t ws_queued_bytes_ = 0;
 };
 
 // ── HttpServer ─────────────────────────────────────────────────────────────

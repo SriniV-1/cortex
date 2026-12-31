@@ -126,9 +126,9 @@ jobs:
       - name: Apply database schema
         run: |
           if [[ "$RUNNER_OS" == "macOS" ]]; then
-            /opt/homebrew/opt/postgresql@15/bin/psql -p 5432 -d cortex_test -f sql/schema.sql -q
+            /opt/homebrew/opt/postgresql@15/bin/psql -v ON_ERROR_STOP=1 -p 5432 -d cortex_test -f sql/schema.sql -q
           else
-            psql -d cortex_test -f sql/schema.sql -q
+            psql -v ON_ERROR_STOP=1 -d cortex_test -f sql/schema.sql -q
           fi
 
       - name: Configure CMake
@@ -148,8 +148,23 @@ jobs:
       - name: Build
         run: cmake --build build -j$(nproc 2>/dev/null || sysctl -n hw.logicalcpu)
 
-      - name: Run unit tests
-        run: cd build && ctest --output-on-failure --timeout 60
+      - name: Run unit tests and repeat database fixtures
+        env:
+          CORTEX_TEST_DB: "host=localhost port=5432 dbname=cortex_test"
+          CORTEX_RUN_DB_TESTS: "1"
+        run: |
+          cd build
+          ctest --output-on-failure --timeout 60 --output-junit first.xml
+          ctest --output-on-failure --timeout 60 -R '^BulkInserterTest[.]' --output-junit second.xml
+          python3 ../scripts/check_db_tests.py first.xml second.xml
+
+      - name: Measure fixed-rate WebSocket output
+        if: runner.os == 'Linux' && matrix.build_type == 'Release'
+        run: |
+          ulimit -n 4096
+          for percent in 0 1 10; do
+            ./build/cortex_ws_backpressure "$percent"
+          done
 
       - name: Run integration tests
         env:

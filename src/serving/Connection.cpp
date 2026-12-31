@@ -111,7 +111,7 @@ void Connection::close() { state_ = State::Closing; }
 
 void Connection::on_readable() {
     char buf[16384];
-    while (true) {
+    while (!closed()) {
         ssize_t n = ::read(fd_, buf, sizeof(buf));
         if (n > 0) {
             if (state_ == State::WebSocket) {
@@ -126,6 +126,7 @@ void Connection::on_readable() {
 }
 
 void Connection::on_writable() {
+    if (closed()) return;
     if (state_ == State::WebSocket) { ws_flush_outbound(); return; }
     while (write_buf_offset_ < write_buf_.size()) {
         ssize_t n = ::write(fd_, write_buf_.data() + write_buf_offset_,
@@ -324,8 +325,8 @@ void Connection::upgrade_to_websocket(const std::string& key,
          << "Sec-WebSocket-Accept: " << accept << "\r\n"
          << "\r\n";
     write_buf_ += resp.str();
-    state_ = State::WebSocket;
     subscribed_game_ = game_id;
+    state_ = State::WebSocket;  // publish subscription to the broadcaster
     poller_.modify(fd_, IOEvent::Readable | IOEvent::Writable);
     auto log = cortex::get_logger("ws");
     log->info("WebSocket upgraded fd={} game={}", fd_, game_id);
@@ -351,27 +352,35 @@ std::string Connection::ws_encode_frame(const std::string& payload) {
 }
 
 void Connection::ws_send(std::string payload) {
-    std::string frame = ws_encode_frame(payload);
-    {
-        std::lock_guard lock(ws_out_mu_);
-        if (ws_out_queue_.size() >= kMaxWsQueueFrames) {
-            auto log = cortex::get_logger("ws");
-            log->warn("WebSocket fd={} exceeded {} queued frames — disconnecting slow client",
-                       fd_, kMaxWsQueueFrames);
-            state_ = State::Closing;
-            return;
-        }
-        ws_out_queue_.push(std::move(frame));
+    ws_enqueue(ws_encode_frame(payload));
+}
+
+void Connection::ws_enqueue(std::string frame) {
+    std::lock_guard lock(ws_out_mu_);
+    if (!is_ws()) return;
+    const auto pending = write_buf_.size() - write_buf_offset_ + ws_queued_bytes_;
+    if (ws_out_queue_.size() >= kMaxWsQueueFrames ||
+        pending > kMaxWsPendingBytes || frame.size() > kMaxWsPendingBytes - pending) {
+        close();
+        // Wake a blocked poller even if the peer never becomes writable.
+        // The poller thread retains ownership of final descriptor cleanup.
+        ::shutdown(fd_, SHUT_RDWR);
+        return;
     }
+    ws_out_queue_.push(std::move(frame));
+    ws_queued_bytes_ += ws_out_queue_.back().size();
     poller_.modify(fd_, IOEvent::Readable | IOEvent::Writable);
 }
 
 void Connection::ws_flush_outbound() {
-    {
-        std::lock_guard lock(ws_out_mu_);
-        while (!ws_out_queue_.empty()) {
-            write_buf_ += ws_out_queue_.front(); ws_out_queue_.pop();
-        }
+    // Serialize nonblocking writes and interest changes with enqueue. This
+    // prevents disabling Writable just after a new frame arrives.
+    std::lock_guard lock(ws_out_mu_);
+    if (closed()) return;
+    while (!ws_out_queue_.empty()) {
+        write_buf_ += ws_out_queue_.front();
+        ws_queued_bytes_ -= ws_out_queue_.front().size();
+        ws_out_queue_.pop();
     }
     while (write_buf_offset_ < write_buf_.size()) {
         ssize_t n = ::write(fd_, write_buf_.data() + write_buf_offset_,
@@ -423,8 +432,8 @@ void Connection::ws_parse_incoming() {
             pong_frame += static_cast<char>(0x8A);
             pong_frame += static_cast<char>(payload.size() & 0x7F);
             pong_frame += payload;
-            std::lock_guard lock(ws_out_mu_);
-            ws_out_queue_.push(pong_frame);
+            ws_enqueue(std::move(pong_frame));
+            if (closed()) return;
         }
     }
     // Compact read buffer

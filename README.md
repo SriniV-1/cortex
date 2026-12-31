@@ -393,7 +393,7 @@ Each event is encoded as a normalized 8-float feature vector capturing score dif
 The server is designed for long-running deployment with no memory leaks:
 
 - **StatAccumulator eviction** — a background thread runs every 10 minutes and evicts in-memory stat entries for games with no activity in the last 4 hours
-- **WebSocket backpressure** — per-connection outbound frame queue capped at 1024 frames; slow clients that exceed the cap are disconnected
+- **WebSocket backpressure** — each connection allows up to 1,024 queued frames and 256 KiB of unsent bytes across the queue and write buffer. Exceeding either limit disconnects that reader.
 - **Graceful shutdown** — all background threads use interruptible sleep (1-second tick checking `stop_requested()`); explicit `request_stop()` + `join()` in controlled order before locals destruct
 - **AddressSanitizer + UBSan clean** — Debug builds compile with `-fsanitize=address,undefined`, and the CI Debug job runs the unit, property and integration suites on that build
 
@@ -405,13 +405,16 @@ The server is designed for long-running deployment with no memory leaks:
 cd build && ctest --output-on-failure
 ```
 
-136 tests: 116 unit tests across 18 suites (NBAClient, BulkInserter, RingBuffer, StatAccumulator, StreamProcessor, WinProbModel, KqueuePoller, HttpServer, RedisCache, Router, ConsistentHashRing, and more), 14 RapidCheck property tests and 6 integration tests. Plus libFuzzer harnesses for the HTTP parser and WebSocket frame decoder.
+See the [recovery matrix](docs/RECOVERY.md) for repeatable PostgreSQL and slow-reader checks.
+
+Unit tests cover NBAClient, BulkInserter, RingBuffer, StatAccumulator, StreamProcessor, WinProbModel, KqueuePoller, HttpServer, RedisCache, Router, ConsistentHashRing, and more. There are also 14 RapidCheck property tests and 6 integration tests. Plus libFuzzer harnesses for the HTTP parser and WebSocket frame decoder.
 
 Benchmarks:
 ```bash
 ./build/cortex_bench       # query latency (p50/p95/p99)
 ./build/cortex_throughput  # ring buffer throughput
 ./build/cortex_ws_load     # WebSocket broadcast latency (1000 clients)
+./build/cortex_ws_backpressure 10  # fixed rate with 10% stopped readers
 ./build/cortex_similarity  # HNSW vs exact NEON scan: recall@10, latency, speedup
 ```
 

@@ -10,7 +10,21 @@ Each test owns a synthetic game ID and removes its rows. Run against a dedicated
 | Two simultaneous retries | Both writers can pass the initial check. A late error can replace success. | One insert, one skip, zero errors. |
 | Stalled WebSocket reader | Unsent bytes can accumulate across flushes. | Disconnect the reader before outstanding bytes exceed 256 KiB. |
 
-Each successful recovery checks every persisted field for actions 1–50, including the composite event key, and exactly one completion record with count 50. Existing orphan rows from earlier imports require a separate audit.
+Each successful recovery checks every persisted field for actions 1–50, including the composite event key, and exactly one completion record with count 50. Before replaying an older import, check for existing rows that would conflict with COPY.
+
+## Inspect older imports
+
+Run the [read-only audit](../sql/audit_legacy_imports.sql) with access to `games`, `play_events` and `etl_progress`. It scans and sorts events across all partitions. On a large database, schedule it during quiet hours or use a replica.
+
+```bash
+PGOPTIONS='-c default_transaction_read_only=on' psql -X -v ON_ERROR_STOP=1 "$CORTEX_DB" -f sql/audit_legacy_imports.sql
+```
+
+Each result identifies one game and lists its recorded season, markers, event count and suspected problems. Review rows without markers, partial or error markers with rows, and done markers with missing or miscounted events. Repeated event IDs and action numbers within a game are listed even when timestamps differ. The current primary key permits the same event ID at two timestamps.
+
+Events carry no season. Multiple marker seasons or a conflict with the games table produce `ambiguous_season`. The audit compares counts only for a single, nonconflicting marker. A missing season stays null. Check the original feed before replaying a flagged game. An empty report cannot establish that every event value matches the feed.
+
+Run `CORTEX_TEST_DB=cortex_test bash tests/sql/test_legacy_imports.sh` to verify the report against temporary tables. The fixture rolls back at the end.
 
 ## Reproduce
 

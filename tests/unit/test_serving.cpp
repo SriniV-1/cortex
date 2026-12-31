@@ -22,6 +22,7 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <netdb.h>
+#include <fcntl.h>
 
 using namespace cortex::serving;
 using namespace cortex::stream;
@@ -275,3 +276,64 @@ TEST(RedisCache, MissingKeyReturnsNullopt) {
     }
     EXPECT_FALSE(cache.get("cortex_definitely_missing_key_xyz").has_value());
 }
+
+// Drive a real nonblocking output socket to EAGAIN without a server or Redis.
+
+namespace {
+class TestPoller final : public IOPoller {
+public:
+    void add(int, IOEvent, IOCallback) override {}
+    void modify(int, IOEvent event) override { interest = event; }
+    void remove(int) override {}
+    void run() override {}
+    void stop() override {}
+    void wakeup() override {}
+    IOEvent interest = IOEvent::Readable;
+};
+
+class WebSocketBackpressure : public ::testing::Test {
+protected:
+    TestPoller poller;
+    int peer = -1;
+    std::unique_ptr<Connection> server;
+
+    void SetUp() override {
+        int sockets[2];
+        ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
+        peer = sockets[1];
+        server = std::make_unique<Connection>(sockets[0], poller);
+        int size = 4096;
+        ASSERT_EQ(::setsockopt(server->fd(), SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)), 0);
+        ASSERT_EQ(::fcntl(server->fd(), F_SETFL, O_NONBLOCK), 0);
+        server->upgrade_to_websocket("dGhlIHNhbXBsZSBub25jZQ==", "0022300001");
+        server->on_writable();
+    }
+    void TearDown() override {
+        if (peer >= 0) ::close(peer);
+    }
+};
+
+TEST_F(WebSocketBackpressure, PendingWritesCountAfterFlush) {
+    std::string payload(180 * 1024, 'x');
+    server->ws_send(payload);
+    server->on_writable();
+    ASSERT_FALSE(server->closed());
+    ASSERT_TRUE(poller.interest & IOEvent::Writable);
+    server->ws_send(payload);
+    EXPECT_TRUE(server->closed()) << "accepted second frame after partial write";
+}
+
+TEST_F(WebSocketBackpressure, CountsFrameHeaderAndReclaimsSentBytes) {
+    for (int i = 0; i < 1100; ++i) {
+        server->ws_send("ok");
+        server->on_writable();
+        ASSERT_FALSE(server->closed());
+        char received[512];
+        ASSERT_GT(::recv(peer, received, sizeof(received), MSG_DONTWAIT), 0);
+    }
+    server->ws_send(std::string(256 * 1024 - 10, 'x'));
+    ASSERT_FALSE(server->closed());
+    server->ws_send("");
+    EXPECT_TRUE(server->closed());
+}
+} // namespace

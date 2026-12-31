@@ -41,6 +41,18 @@ namespace {
         }
         return game_date + "T00:00:00Z";
     }
+    void write_progress(pqxx::work& tx, int season, const std::string& game_id,
+                        int64_t count, const char* status, const char* error = "") {
+        // A late error report after rollback must never undo a concurrent success.
+        tx.exec_params(
+            "INSERT INTO etl_progress (season, game_id, event_count, status, error_msg) "
+            "VALUES ($1, $2, $3, $4, NULLIF($5, '')) "
+            "ON CONFLICT (season, game_id) DO UPDATE SET "
+            "status=EXCLUDED.status, event_count=EXCLUDED.event_count, "
+            "error_msg=EXCLUDED.error_msg, fetched_at=now() "
+            "WHERE etl_progress.status <> 'done'",
+            season, game_id, count, status, error);
+    }
 } // namespace
 
 BulkInserter::BulkInserter(const std::string& conn_str)
@@ -156,24 +168,29 @@ int64_t BulkInserter::bulk_insert_play_by_play(
         int season,
         const std::string& season_type) {
 
-    if (is_game_loaded(pbp.game_id)) {
-        log->debug("Skipping already-loaded game {}", pbp.game_id);
-        stats_.games_skipped++;
-        return 0;
-    }
-
-    if (pbp.actions.empty()) {
-        log->warn("No actions for game {}", pbp.game_id);
-        mark_progress(pbp.game_id, season, 0, "partial", "no actions");
-        return 0;
-    }
-
     int64_t inserted = 0;
     // Derive a fallback date string from season (e.g. 2023 → "2023-10-01")
     std::string fallback_date = std::format("{}-10-01", season);
 
     try {
         pqxx::work txn(conn_);
+
+        // No row exists on the first attempt. Lock the logical key, then check
+        // in a separate statement so READ COMMITTED sees a waiting writer's result.
+        txn.exec_params("SELECT pg_advisory_xact_lock($1::int, hashtext($2))",
+                        season, pbp.game_id);
+        if (!txn.exec_params(
+                "SELECT 1 FROM etl_progress WHERE season=$1 AND game_id=$2 AND status='done'",
+                season, pbp.game_id).empty()) {
+            txn.commit();
+            ++stats_.games_skipped;
+            return 0;
+        }
+        if (pbp.actions.empty()) {
+            write_progress(txn, season, pbp.game_id, 0, "partial", "no actions");
+            txn.commit();
+            return 0;
+        }
 
         // Stable event_id: pack game counter (digits 3–9 of game_id) × 10000 + action_number.
         // This fits in int64 and is unique across all seasons.
@@ -218,56 +235,26 @@ int64_t BulkInserter::bulk_insert_play_by_play(
             stream.complete();
         }
 
-        // Commit the COPY transaction BEFORE marking progress —
-        // libpqxx doesn't allow two concurrent transactions on one connection.
+        write_progress(txn, season, pbp.game_id, inserted, "done");
         txn.commit();
-
-        mark_progress(pbp.game_id, season, inserted);
         stats_.events_inserted += inserted;
         stats_.games_inserted++;
         log->info("Loaded game {} — {} events", pbp.game_id, inserted);
 
     } catch (const std::exception& e) {
         log->error("Failed to insert game {}: {}", pbp.game_id, e.what());
-        mark_progress(pbp.game_id, season, 0, "error", e.what());
+        try {
+            pqxx::work report(conn_);
+            write_progress(report, season, pbp.game_id, 0, "error", e.what());
+            report.commit();
+        } catch (const std::exception& failure) {
+            log->error("Failed to record error for {}: {}", pbp.game_id, failure.what());
+        }
         stats_.errors++;
         return 0;
     }
 
     return inserted;
-}
-
-// ── ETL progress tracking ──────────────────────────────────────────────────
-void BulkInserter::mark_progress(
-        const std::string& game_id,
-        int season,
-        int64_t event_count,
-        const std::string& status,
-        const std::string& error_msg) {
-
-    try {
-        pqxx::work txn(conn_);
-        if (error_msg.empty()) {
-            txn.exec_params(
-                "INSERT INTO etl_progress (season, game_id, event_count, status) "
-                "VALUES ($1, $2, $3, $4) "
-                "ON CONFLICT (season, game_id) DO UPDATE "
-                "SET status=$4, event_count=$3, fetched_at=now()",
-                season, game_id.c_str(), static_cast<int>(event_count), status.c_str()
-            );
-        } else {
-            txn.exec_params(
-                "INSERT INTO etl_progress (season, game_id, event_count, status, error_msg) "
-                "VALUES ($1, $2, $3, $4, $5) "
-                "ON CONFLICT (season, game_id) DO UPDATE "
-                "SET status=$4, event_count=$3, error_msg=$5, fetched_at=now()",
-                season, game_id.c_str(), static_cast<int>(event_count), status.c_str(), error_msg.c_str()
-            );
-        }
-        txn.commit();
-    } catch (const std::exception& e) {
-        log->error("mark_progress failed for {}: {}", game_id, e.what());
-    }
 }
 
 } // namespace cortex::etl

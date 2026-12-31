@@ -53,11 +53,6 @@ public:
 private:
     pqxx::connection conn_;
     InsertStats      stats_;
-
-    // Mark etl_progress for a game (called after successful COPY).
-    void mark_progress(const std::string& game_id, int season,
-                       int64_t event_count, const std::string& status = "done",
-                       const std::string& error_msg = "");
 };
 
 } // namespace cortex::etl

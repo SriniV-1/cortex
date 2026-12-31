@@ -281,6 +281,14 @@ target_link_libraries(cortex_tests PRIVATE
     GTest::gtest_main
 )
 
+# Optional rollback comparison. Avoid rebuilding gRPC and unrelated tests for
+# the baseline. These fixtures are already registered in cortex_tests above.
+add_executable(cortex_recovery_tests EXCLUDE_FROM_ALL
+    tests/unit/test_bulk_inserter.cpp
+    tests/unit/test_serving.cpp
+)
+target_link_libraries(cortex_recovery_tests PRIVATE cortex_serving_lib GTest::gtest_main)
+
 include(GoogleTest)
 gtest_discover_tests(cortex_tests DISCOVERY_TIMEOUT 30)
 
@@ -331,6 +339,8 @@ target_include_directories(cortex_server PRIVATE ${ORT_INCLUDE_DIR})
 # ── WebSocket load test ───────────────────────────────────────────────────
 add_executable(cortex_ws_load tests/benchmarks/bench_ws_load.cpp)
 target_link_libraries(cortex_ws_load PRIVATE cortex_serving_lib)
+add_executable(cortex_ws_backpressure tests/benchmarks/bench_ws_backpressure.cpp)
+target_link_libraries(cortex_ws_backpressure PRIVATE cortex_serving_lib)
 
 # ── Similarity index benchmark ────────────────────────────────────────────
 add_executable(cortex_similarity tests/benchmarks/bench_similarity.cpp)
